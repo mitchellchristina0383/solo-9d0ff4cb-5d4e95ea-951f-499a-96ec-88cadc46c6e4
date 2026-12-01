@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import time
 import uuid
 
@@ -15,9 +16,9 @@ from flask import (
     send_file,
     url_for,
 )
-from PIL import Image
 
 from .coordinator import Coordinator, OFFLINE, ONLINE
+from .image_cache import PixelCache
 from .tiler import TILE_SIZE
 from .worker import SimulatedWorker
 
@@ -85,26 +86,31 @@ def create_app(
         image_path = os.path.join(job_dir, f"source.{ext}")
         upload.save(image_path)
 
+        # 上传校验 = 本任务唯一一次 Pillow 整图解码：解码产物（已完整
+        # load 的像素缓存）直接交给协调器，两台执行器与掉线补片都从它
+        # 裁切，不再每片重解码原图。
         try:
-            with Image.open(image_path) as im:
-                im.load()
-                width, height = im.size
+            cache = PixelCache.decode(image_path, job_id=job_id)
         except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
             abort(400, description="文件无法解析为图片")
 
         coord.load_job(
             image_path=image_path,
             source_filename=upload.filename,
             job_dir=job_dir,
-            width=width,
-            height=height,
+            width=cache.width,
+            height=cache.height,
+            job_id=job_id,
+            cache=cache,
         )
         return jsonify(
             {
                 "job_id": job_id,
                 "source_filename": upload.filename,
-                "width": width,
-                "height": height,
+                "width": cache.width,
+                "height": cache.height,
+                "decode_count": cache.decode_count,
                 "state_url": url_for("get_state"),
             }
         ), 201

@@ -19,6 +19,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Deque, Dict, List, Optional, Tuple
 
+from .image_cache import CacheLease, PixelCache
 from .tiler import TileSpec, build_grid
 
 # 瓦片状态
@@ -41,6 +42,37 @@ class Tile:
     delivered_by: Optional[str] = None
     output_path: Optional[str] = None
     rejected_count: int = 0              # 被拒收的迟到交付次数
+
+
+@dataclass
+class TaskAssignment:
+    """执行器一次领活所得：瓦片描述 + 所属任务目录 + 整图缓存引用。
+
+    ``job_dir`` 与 ``lease`` 在派发时刻绑定，因此换图后旧任务的在途执行器
+    仍可把已取出像素的旧瓦片写回**原任务目录**，并从旧缓存完成裁切。
+    """
+
+    tile_id: str
+    generation: int
+    spec: TileSpec
+    job_id: str
+    job_dir: str
+    lease: CacheLease
+
+
+@dataclass
+class ArchivedJob:
+    """换图后归档的上一个任务：保留瓦片代次记录，供旧在途交付验收。"""
+
+    job_id: str
+    job_dir: str
+    source_filename: str
+    width: int
+    height: int
+    created_at: Optional[float]
+    finished_at: Optional[float]
+    tiles: Dict[str, Tile]
+    tile_order: List[str]
 
 
 @dataclass
@@ -80,6 +112,11 @@ class Coordinator:
         self.created_at: Optional[float] = None
         self.finished_at: Optional[float] = None
 
+        # 当前任务唯一的整图像素缓存（上传校验的一次解码产物，两执行器共用）
+        self._image_cache: Optional[PixelCache] = None
+        # 换图后归档的旧任务（job_id -> ArchivedJob），仅用于旧在途瓦片验收
+        self.archived_jobs: Dict[str, ArchivedJob] = {}
+
         self._reaper_thread: Optional[threading.Thread] = None
         self._reaper_stop = threading.Event()
 
@@ -109,6 +146,8 @@ class Coordinator:
             for w in self.workers.values():
                 w.stop_event.set()
                 w.wake_event.set()
+            if self._image_cache is not None:
+                self._image_cache.retire()
 
     def add_worker(self, worker_id: str, name: str, delay_seconds: float) -> None:
         with self._lock:
@@ -124,11 +163,48 @@ class Coordinator:
         job_dir: str,
         width: int,
         height: int,
+        job_id: Optional[str] = None,
+        cache: Optional[PixelCache] = None,
     ) -> str:
-        """装入一张新底图：重建瓦片表并按连续瓦片行做初始分工。"""
+        """装入一张新底图：重建瓦片表并按连续瓦片行做初始分工。
+
+        整图解码只发生一次：Web 上传校验时已用 :class:`PixelCache.decode`
+        完成解码并把缓存传入；直接调用（自测）时这里补做唯一一次解码。
+        换图前把旧任务的瓦片表归档，旧缓存退休并等待在途执行器取完像素。
+        """
+        if cache is None:
+            # 不在协调器锁内做整图解码，避免大图解码阻塞领活/快照。
+            cache = PixelCache.decode(image_path, job_id=job_id or "")
+        if job_id is None:
+            job_id = cache.job_id or uuid.uuid4().hex[:12]
+        cache.job_id = job_id
+        cache._on_close = self._make_cache_close_logger(job_id)  # noqa: SLF001
+
         with self._lock:
             specs = build_grid(width, height)
-            job_id = uuid.uuid4().hex[:12]
+
+            # 换图：归档上一个当前任务（保留其 Tile 代次记录），
+            # 旧整图缓存退休；仍持有 lease 的在途执行器取完像素后缓存才释放。
+            if self.job_id is not None and self.tiles:
+                old_id = self.job_id
+                self.archived_jobs[old_id] = ArchivedJob(
+                    job_id=old_id,
+                    job_dir=self.job_dir or "",
+                    source_filename=self.source_filename or "",
+                    width=self.image_width,
+                    height=self.image_height,
+                    created_at=self.created_at,
+                    finished_at=self.finished_at,
+                    tiles=self.tiles,
+                    tile_order=self.tile_order,
+                )
+                if self._image_cache is not None:
+                    self._image_cache.retire()
+                self._log(
+                    f"换图：旧任务 {old_id}（{self.source_filename}）转入归档，"
+                    f"旧整图缓存标记退休，等待正在裁片的执行器取完像素后释放",
+                    level="WARN",
+                )
 
             self.job_id = job_id
             self.job_active = True
@@ -139,15 +215,17 @@ class Coordinator:
             self.image_height = height
             self.created_at = time.time()
             self.finished_at = None
-            self.tiles.clear()
-            self.tile_order.clear()
+            self.tiles = {}
+            self.tile_order = []
+            self._image_cache = cache
 
             for spec in specs:
                 tile = Tile(spec=spec)
                 self.tiles[tile.spec.tile_id] = tile
                 self.tile_order.append(tile.spec.tile_id)
 
-            # 执行器统计与队列随新任务重置
+            # 执行器统计与队列随新任务重置（已取出旧瓦片的在途线程凭
+            # TaskAssignment 绑定的旧 job_dir / lease 继续写完旧瓦片）
             for w in self.workers.values():
                 w.queue.clear()
                 w.in_flight = None
@@ -162,9 +240,26 @@ class Coordinator:
                 f"共 {len(specs)} 张瓦片（{specs[-1].row + 1} 行 x "
                 f"{specs[-1].col + 1} 列）"
             )
+            self._log(
+                f"整图解码缓存就绪：{cache.mode} {width}x{height}，"
+                f"1 次 Pillow 整图解码 / 约 {cache.buffer_bytes / 1048576:.1f} MiB "
+                f"像素，上传校验与两台执行器（含掉线补片）共用同一份缓存"
+            )
             self._initial_split()
             self._wake_all()
             return job_id
+
+    def _make_cache_close_logger(self, job_id: str):
+        """生成缓存真正回收时的事件日志回调（供页面/接口观测回收时机）。"""
+
+        def _on_close(cache: PixelCache) -> None:
+            self._log(
+                f"整图缓存已释放：任务 {job_id} 的 {cache.mode} "
+                f"{cache.width}x{cache.height} 像素缓存回收"
+                f"（在途裁切租约归零，decode_count={cache.decode_count}）"
+            )
+
+        return _on_close
 
     def _initial_split(self) -> None:
         """按连续瓦片行把瓦片均分给各执行器。"""
@@ -216,17 +311,36 @@ class Coordinator:
             if w and w.state == ONLINE:
                 w.last_heartbeat = time.time()
 
-    def next_task(self, worker_id: str) -> Optional[Tuple[str, int, TileSpec]]:
+    def next_task(self, worker_id: str) -> Optional[TaskAssignment]:
         """执行器领取下一张瓦片。
 
         顺序：自己队列 -> 空闲则从其他在线执行器队列尾部偷取尚未开工的瓦片。
-        返回 (tile_id, generation, spec)，没有活时返回 None。
+        返回 :class:`TaskAssignment`（含瓦片描述、任务目录与整图缓存 lease），
+        没有活时返回 None。lease 在派发时取得，执行器 crop 取完像素后释放；
+        任务目录随任务绑定，换图后旧任务瓦片仍写回原目录。
         """
         with self._lock:
             w = self.workers.get(worker_id)
             if not w or w.state != ONLINE or not self.job_active:
                 return None
+            cache = self._image_cache
+            if cache is None:
+                return None
             w.last_heartbeat = time.time()
+
+            def _assignment(tile_id: str, generation: int, spec: TileSpec) -> TaskAssignment:
+                # 与 load_job 换图互斥（同一把协调器锁）：要么拿到旧缓存的
+                # lease（旧缓存等本次裁切取完像素），要么拿到新缓存。
+                lease = cache.acquire()
+                w.in_flight = tile_id
+                return TaskAssignment(
+                    tile_id=tile_id,
+                    generation=generation,
+                    spec=spec,
+                    job_id=self.job_id or "",
+                    job_dir=self.job_dir or "",
+                    lease=lease,
+                )
 
             # 1. 自己的待办
             while w.queue:
@@ -238,8 +352,7 @@ class Coordinator:
                     and tile.owner == worker_id
                     and tile.generation == gen
                 ):
-                    w.in_flight = tile_id
-                    return tile_id, gen, tile.spec
+                    return _assignment(tile_id, gen, tile.spec)
                 # 队列里残留的失效条目（理论上会被重派流程清掉，这里兜底丢弃）
 
             # 2. work stealing：挑队列最长的在线执行器，接手其尾部一半
@@ -291,13 +404,12 @@ class Coordinator:
             tile.owner = worker_id
             tile.generation += 1
             tile.attempts += 1
-            w.in_flight = first_id
             w.stolen += 1
             self._log(
                 f"工作偷取：{w.name} 空闲，从 {victim.name} 接手未开工瓦片 "
                 f"{first_id} 并立即开工（代次 {tile.generation}）"
             )
-            return first_id, tile.generation, tile.spec
+            return _assignment(first_id, tile.generation, tile.spec)
 
     def deliver(
         self,
@@ -305,13 +417,28 @@ class Coordinator:
         tile_id: str,
         generation: int,
         output_path: str,
+        job_id: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        """执行器交付成品。代次不匹配 / 已重派 / 已交付 -> 拒收。"""
+        """执行器交付成品。代次不匹配 / 已重派 / 已交付 -> 拒收。
+
+        ``job_id`` 指向换图前归档的旧任务时，在归档瓦片表内做同样的
+        owner+generation 校验；验收通过只记录到旧任务，不污染新任务的
+        执行器统计，旧 PNG 保留在原任务目录。
+        """
         with self._lock:
             w = self.workers.get(worker_id)
+            if not w:
+                return False, "未知执行器"
+
+            archive = self.archived_jobs.get(job_id) if job_id else None
+            if archive is not None:
+                return self._deliver_archived_locked(
+                    w, archive, tile_id, generation, output_path
+                )
+
             tile = self.tiles.get(tile_id)
-            if not w or not tile:
-                return False, "未知执行器或瓦片"
+            if not tile:
+                return False, "未知任务或瓦片（可能已换图归档）"
 
             if tile.state == DELIVERED:
                 tile.rejected_count += 1
@@ -345,13 +472,65 @@ class Coordinator:
             self._maybe_finish_locked()
             return True, "已验收"
 
+    def _deliver_archived_locked(
+        self,
+        w: Worker,
+        archive: ArchivedJob,
+        tile_id: str,
+        generation: int,
+        output_path: str,
+    ) -> Tuple[bool, str]:
+        """验收换图后才完成的旧任务瓦片（调用方需持锁）。"""
+        tile = archive.tiles.get(tile_id)
+        if tile is None:
+            return False, "旧任务中未知瓦片"
+
+        if tile.state == DELIVERED:
+            tile.rejected_count += 1
+            self._log(
+                f"旧任务 {archive.job_id}：拒收 {w.name} 的迟到瓦片 {tile_id}（已交付）",
+                level="WARN",
+            )
+            return False, "旧瓦片已交付，迟到结果拒收"
+
+        if tile.owner != w.worker_id or tile.generation != generation:
+            tile.rejected_count += 1
+            self._log(
+                f"旧任务 {archive.job_id}：拒收 {w.name} 的旧瓦片 {tile_id}："
+                f"代次不符（交付 {generation}，当前 {tile.generation}）",
+                level="WARN",
+            )
+            return False, "旧瓦片已重派，迟到结果拒收"
+
+        tile.state = DELIVERED
+        tile.delivered_by = w.worker_id
+        tile.output_path = output_path
+        self._log(
+            f"换图后补验收：{w.name} 写完旧任务 {archive.job_id} 瓦片 {tile_id} "
+            f"({tile.spec.width}x{tile.spec.height} PNG)，保留于原任务目录"
+        )
+        return True, "旧任务瓦片已验收"
+
     def task_failed(self, worker_id: str, tile_id: str, generation: int,
-                    error: str) -> None:
-        """切割本身报错时：瓦片退回待办并重派，避免任务卡死。"""
+                    error: str, job_id: Optional[str] = None) -> None:
+        """切割本身报错时：当前任务瓦片退回待办并重派，避免任务卡死。"""
         with self._lock:
             w = self.workers.get(worker_id)
+            if not w:
+                return
+            archive = self.archived_jobs.get(job_id) if job_id else None
+            if archive is not None:
+                tile = archive.tiles.get(tile_id)
+                if tile is not None:
+                    self._log(
+                        f"旧任务 {archive.job_id}：{w.name} 切割瓦片 {tile_id} "
+                        f"失败（{error}），旧任务已归档不再重派",
+                        level="WARN",
+                    )
+                return
+
             tile = self.tiles.get(tile_id)
-            if not w or not tile:
+            if not tile:
                 return
             w.in_flight = None
             if tile.state == DELIVERED:
@@ -477,6 +656,10 @@ class Coordinator:
             self.finished_at = time.time()
             duration = self.finished_at - (self.created_at or self.finished_at)
             self._log(f"全部 {len(self.tiles)} 张瓦片交付完成，用时 {duration:.2f}s")
+            # 切完即回收整图缓存：最后一张瓦片的 lease 在 crop 后已释放，
+            # retire 会立即关闭；若仍有极端在途引用，也会在其释放时关闭。
+            if self._image_cache is not None:
+                self._image_cache.retire()
 
     def snapshot(self) -> dict:
         """供前端轮询的完整只读状态。"""
@@ -527,6 +710,7 @@ class Coordinator:
                 )
 
             total = len(self.tiles)
+            cache_stats = self._image_cache.stats() if self._image_cache else None
             return {
                 "job": {
                     "job_id": self.job_id,
@@ -548,6 +732,11 @@ class Coordinator:
                         if self.created_at
                         else None
                     ),
+                    # 当前任务的整图解码次数：共享缓存方案下恒为 1
+                    # （上传校验那次解码，两台执行器与掉线补片均复用）。
+                    "decode_count": cache_stats["decode_count"] if cache_stats else 0,
+                    "pixel_cache": cache_stats,
+                    "archived_jobs": len(self.archived_jobs),
                 },
                 "workers": workers_out,
                 "tiles": tiles_out,

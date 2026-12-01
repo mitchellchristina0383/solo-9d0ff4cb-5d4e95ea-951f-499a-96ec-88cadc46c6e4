@@ -1,0 +1,22 @@
+# 本地虚拟环境与运行数据不进入构建上下文
+.venv/
+venv/
+env/
+data/
+
+# Python 缓存
+**__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 版本控制与测试/文档（镜像只需要 requirements、app、wsgi.py）
+.git/
+.gitignore
+tests/
+README.md
+
+# 编辑器/系统杂项
+.vscode/
+.idea/
+.DS_Store

@@ -20,6 +20,8 @@
   header { padding: 16px 24px; border-bottom: 1px solid var(--line); }
   header h1 { margin: 0 0 4px; font-size: 20px; }
   header p { margin: 0; color: var(--muted); font-size: 13px; }
+  .cache-ok { color: var(--ok); }
+  .cache-wait { color: var(--run); }
   .layout { display: grid; grid-template-columns: 340px 1fr; gap: 16px; padding: 16px 24px; }
   .panel {
     background: var(--panel); border: 1px solid var(--line);
@@ -103,7 +105,7 @@
 <body>
 <header>
   <h1>航测底图切片调度演示</h1>
-  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 两台本地模拟执行器 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收</p>
+  <p>256×256 PNG 瓦片 · 边缘按实际尺寸裁切 · 上传校验与两台执行器共用一次 Pillow 整图解码 · 连续行分工 → 空闲偷取 → 掉线重派 / 迟到拒收 · 换图缓存按在途裁切租约回收</p>
 </header>
 
 <div class="layout">
@@ -116,7 +118,8 @@
       </div>
       <div class="flash" id="upload-flash"></div>
       <p class="hint" style="margin-bottom:0">
-        支持 PNG / JPG / TIFF / BMP / WebP，≤64 MiB。上传新图会开启新任务并重置两台执行器。
+        支持 PNG / JPG / TIFF / BMP / WebP，≤64 MiB。上传新图会开启新任务并重置两台执行器。<br>
+        上传校验即完成<b style="color:var(--a)">唯一一次整图解码</b>，A/B 裁片与掉线补片共用同一份内存像素缓存（每任务最多一份）；切完或换图后，旧缓存等正在裁片的执行器取完像素即释放。
       </p>
     </div>
 
@@ -286,6 +289,20 @@ function renderJob(job) {
   el.className = "job-meta";
   const safeName = (job.source_filename || "").replace(/[&<>"']/g,
     ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  const cc = job.pixel_cache || null;
+  const decodeTitle = "上传校验的 Pillow 整图解码次数；两台执行器裁片与掉线补片均复用同一份解码缓存";
+  let cacheText = "—";
+  let cacheCls = "";
+  if (cc) {
+    const mib = (cc.buffer_bytes / 1048576).toFixed(1);
+    if (cc.released) {
+      cacheText = `已回收（${mib} MiB 像素释放）`;
+      cacheCls = "cache-ok";
+    } else {
+      cacheText = `1 份整图 ${cc.mode} ${mib} MiB · 在裁租约 ${cc.active_leases}`;
+      cacheCls = cc.active_leases > 0 ? "cache-wait" : "";
+    }
+  }
   el.innerHTML = `
     <div>任务 ID<b>${job.job_id}</b></div>
     <div>源文件<b title="${safeName}">${safeName}</b></div>
@@ -293,7 +310,9 @@ function renderJob(job) {
     <div>瓦片总数<b>${job.total}</b></div>
     <div>已交付 / 切割中 / 待派
       <b>${job.counts.DELIVERED} / ${job.counts.ASSIGNED} / ${job.counts.PENDING}</b></div>
-    <div>状态<b>${job.active ? "进行中" : "已完成"}（${job.duration ?? "-"} s）</b></div>`;
+    <div>状态<b>${job.active ? "进行中" : "已完成"}（${job.duration ?? "-"} s）</b></div>
+    <div title="${decodeTitle}">整图解码次数<b style="color:var(--a)">${job.decode_count ?? 0} 次（每任务 1 次）</b></div>
+    <div>整图像素缓存<b class="${cacheCls}" style="font-size:12px">${cacheText}</b></div>`;
   document.getElementById("progress").style.width = (job.progress * 100).toFixed(1) + "%";
 }
 
